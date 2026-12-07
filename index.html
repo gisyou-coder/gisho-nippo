@@ -87,6 +87,16 @@ select option{background:var(--bg2);}
 .loading{text-align:center;padding:40px;color:var(--text3);font-size:13px;}
 /* 高速選択ドロップダウン */
 .hwy-select{padding:5px 8px;font-size:12px;background:var(--bg);border:1px solid var(--border2);border-radius:6px;color:var(--text);}
+/* 候補ドロップダウン（削除ボタン付き） */
+.combo-dd{position:fixed;display:none;background:var(--bg2);border:1px solid var(--border2);border-radius:6px;z-index:1000;max-height:220px;overflow-y:auto;box-shadow:0 4px 14px #000a;}
+.combo-item{display:flex;align-items:center;border-bottom:1px solid var(--border);}
+.combo-item:last-child{border-bottom:none;}
+.combo-item span{flex:1;padding:10px 12px;cursor:pointer;font-size:13px;}
+.combo-item span:hover{background:var(--bg3);}
+.combo-del{background:none;border:none;border-left:1px solid var(--border);color:var(--text3);padding:10px 14px;cursor:pointer;font-size:13px;}
+.combo-del:hover{color:var(--red);}
+.badge-gray{background:#33415544;color:var(--text3);}
+.site-meta{font-size:11px;color:var(--text3);margin-bottom:8px;line-height:1.6;}
 @media(min-width:600px){.content{padding:20px;}}
 </style>
 </head>
@@ -105,9 +115,19 @@ const SUBMK='gisho_submaster_v1';   // {会社名:{unitPrice:0}}
 const MATMK='gisho_matmaster_v1';   // {品名:{qty:0,price:0}}
 const CONMK='gisho_conmaster_v1';   // {品名:{qty:0,price:0}}
 const HWYMK='gisho_hwymaster_v1';   // [{id,from,to,oneway,roundtrip}]
+const WORKMK='gisho_workermaster_v1'; // {作業員名:{unitPrice:0}}  v6追加
 
 const load=k=>{try{const r=localStorage.getItem(k);return r?JSON.parse(r):null;}catch{return null;}};
-const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));}catch{}};
+// v7: 同期用キー（データ本体のキーは一切変更していません）
+const DELK='gisho_deleted_v1';   // 削除した日報の記録 {id:削除時刻}（端末間で削除を反映するため）
+const SYNCK='gisho_sync_v1';     // 同期設定 {url,token,lastSync}（バックアップには含めない）
+const METAK='gisho_meta_v1';     // {dirty:未送信の変更があるか}
+const DATA_KEYS=[SK,MK,CK,TK,SITEMK,SUBMK,MATMK,CONMK,HWYMK,WORKMK,DELK];
+let applyingRemote=false;
+const save=(k,v)=>{
+  try{localStorage.setItem(k,JSON.stringify(v));}catch{}
+  if(!applyingRemote&&DATA_KEYS.includes(k)) markDirty();
+};
 
 const loadReports=()=>load(SK)||{};
 const saveReports=d=>save(SK,d);
@@ -127,6 +147,8 @@ const loadConMaster=()=>load(CONMK)||{};
 const saveConMaster=s=>save(CONMK,s);
 const loadHwyMaster=()=>load(HWYMK)||[];       // [{id,from,to,oneway,roundtrip}]
 const saveHwyMaster=s=>save(HWYMK,s);
+const loadWorkerMaster=()=>load(WORKMK)||{};
+const saveWorkerMaster=s=>save(WORKMK,s);
 
 // ===================== HELPERS =====================
 const fmt=n=>Math.round(n).toLocaleString('ja-JP');
@@ -141,6 +163,21 @@ const calcRows=rows=>rows.reduce((s,r)=>{
   const q=parseFloat(r.qty)||0,p=parseFloat(r.price)||0;return s+q*p;
 },0);
 const calcTRows=rows=>rows.reduce((s,r)=>s+(parseFloat(r.price)||0),0);
+const esc=s=>String(s??'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+
+// 旧バージョンの「行追加」で同じ行が二重保存されていた分を、計算・表示時に除外する（データ自体は変更しない）
+const dedupePeople=(arr=[])=>{
+  const out=[];
+  (arr||[]).forEach(p=>{
+    const prev=out[out.length-1];
+    if(prev&&p.name&&prev.name===p.name&&String(prev.count)===String(p.count)) return;
+    out.push(p);
+  });
+  return out;
+};
+// 人工数（作業員は人数未入力なら1人として数える）
+const workerCount=w=>parseFloat(w.count)||(w.name?1:0);
+const subCount=s=>parseFloat(s.count)||0;
 
 const contractTotal=(siteName,siteMaster)=>{
   const sm=siteMaster[siteName];if(!sm) return 0;
@@ -182,7 +219,10 @@ let state={
   matMaster:loadMatMaster(),
   conMaster:loadConMaster(),
   hwyMaster:loadHwyMaster(),
+  workerMaster:loadWorkerMaster(),
   title:loadTitle(),
+  summaryMode:'month',   // 'month' | 'site'
+  siteFilter:'active',   // 'active' | 'done' | 'all'
   editingId:null,
   showTitleModal:false,
   showMasterTab:'sites',
@@ -190,8 +230,188 @@ let state={
   reportFilterYm:ym(new Date()),
 };
 
+// ===================== GOOGLEドライブ同期 =====================
+const loadSync=()=>{try{return JSON.parse(localStorage.getItem(SYNCK))||{};}catch{return{};}};
+const saveSync=c=>{try{localStorage.setItem(SYNCK,JSON.stringify(c));}catch{}};
+const getMeta=()=>{try{return JSON.parse(localStorage.getItem(METAK))||{dirty:true};}catch{return{dirty:true};}};
+const setMeta=m=>{try{localStorage.setItem(METAK,JSON.stringify(m));}catch{}};
+const syncOn=()=>{const c=loadSync();return !!(c.url&&c.token);};
+let editSeq=0,pushTimer=null,syncBusy=false;
+state.syncStatus='idle';
+
+function markDirty(){
+  editSeq++;setMeta({dirty:true});
+  if(!syncOn()) return;
+  setSyncStatus('dirty');
+  clearTimeout(pushTimer);pushTimer=setTimeout(()=>syncNow(false),1500);
+}
+function syncIndicator(){
+  if(!syncOn()) return '';
+  const s=state.syncStatus;
+  if(s==='syncing') return '<span style="color:var(--text2);">🔄 同期中</span>';
+  if(s==='error') return '<span style="color:var(--orange);">⚠ 同期エラー</span>';
+  if(s==='dirty'||getMeta().dirty) return '<span style="color:var(--yellow);">☁ 未送信</span>';
+  return '<span style="color:var(--green);">☁ 同期済</span>';
+}
+function setSyncStatus(s){
+  state.syncStatus=s;
+  const el=document.getElementById('sync-ind');if(el) el.innerHTML=syncIndicator();
+}
+function buildPayload(){
+  return{v:7,savedAt:0,reports:state.reports,master:state.master,clients:state.clients,
+    siteMaster:state.siteMaster,subMaster:state.subMaster,matMaster:state.matMaster,conMaster:state.conMaster,
+    hwyMaster:state.hwyMaster,workerMaster:state.workerMaster,title:state.title,deleted:load(DELK)||{}};
+}
+// 両方の端末で変更があったときの合わせ方：日報は新しい方を採用、候補・マスタは両方を残す
+function mergeData(L,R){
+  const deleted={...(R.deleted||{})};
+  Object.entries(L.deleted||{}).forEach(([id,t])=>{deleted[id]=Math.max(deleted[id]||0,t);});
+  const reports={};
+  new Set([...Object.keys(L.reports||{}),...Object.keys(R.reports||{})]).forEach(id=>{
+    const l=(L.reports||{})[id],r=(R.reports||{})[id];
+    const pick=!l?r:!r?l:((r.updatedAt||0)>(l.updatedAt||0)?r:l);
+    if(deleted[id]&&deleted[id]>=(pick.updatedAt||0)) return;
+    reports[id]=pick;
+  });
+  const master={};
+  new Set([...Object.keys(L.master||{}),...Object.keys(R.master||{})]).forEach(k=>{
+    master[k]=[...new Set([...((L.master||{})[k]||[]),...((R.master||{})[k]||[])])];
+  });
+  const obj=k=>({...(R[k]||{}),...(L[k]||{})});
+  const lh=L.hwyMaster||[];
+  const hwyMaster=[...lh,...(R.hwyMaster||[]).filter(h=>!lh.some(x=>x.id===h.id))];
+  return{v:7,savedAt:0,reports,master,clients:obj('clients'),siteMaster:obj('siteMaster'),
+    subMaster:obj('subMaster'),matMaster:obj('matMaster'),conMaster:obj('conMaster'),
+    workerMaster:obj('workerMaster'),hwyMaster,title:L.title||R.title,deleted};
+}
+function applyData(d){
+  applyingRemote=true;
+  try{
+    if(d.reports){state.reports=d.reports;saveReports(d.reports);}
+    if(d.master){state.master=d.master;saveMaster(d.master);}
+    if(d.clients){state.clients=d.clients;saveClients(d.clients);}
+    if(d.siteMaster){state.siteMaster=d.siteMaster;saveSiteMaster(d.siteMaster);}
+    if(d.subMaster){state.subMaster=d.subMaster;saveSubMaster(d.subMaster);}
+    if(d.matMaster){state.matMaster=d.matMaster;saveMatMaster(d.matMaster);}
+    if(d.conMaster){state.conMaster=d.conMaster;saveConMaster(d.conMaster);}
+    if(d.hwyMaster){state.hwyMaster=d.hwyMaster;saveHwyMaster(d.hwyMaster);}
+    if(d.workerMaster){state.workerMaster=d.workerMaster;saveWorkerMaster(d.workerMaster);}
+    if(d.title){state.title=d.title;saveTitle(d.title);}
+    if(d.deleted) save(DELK,d.deleted);
+  }finally{applyingRemote=false;}
+  // 入力中の画面は書き換えない（入力内容が消えないように）
+  const typing=state.tab==='new'||state.editingId||state.showTitleModal||
+    (document.activeElement&&/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName));
+  if(!typing) render();
+}
+async function syncNow(manual){
+  if(!syncOn()) return false;
+  if(syncBusy){if(manual) alert('同期中です。少し待ってからもう一度押してください');return false;}
+  syncBusy=true;setSyncStatus('syncing');
+  const cfg=loadSync();
+  const startSeq=editSeq;
+  try{
+    const res=await fetch(`${cfg.url}?token=${encodeURIComponent(cfg.token)}&t=${Date.now()}`);
+    const got=await res.json();
+    if(!got.ok) throw new Error(got.error||'読み込みに失敗しました');
+    const remote=got.data;
+    const dirty=getMeta().dirty;
+    const remoteChanged=!!remote&&(remote.savedAt||0)>(cfg.lastSync||0);
+    let toPush=null;
+    if(!remote) toPush=buildPayload();
+    else if(remoteChanged&&dirty){const m=mergeData(buildPayload(),remote);applyData(m);toPush=m;}
+    else if(remoteChanged){
+      if(editSeq===startSeq){applyData(remote);cfg.lastSync=remote.savedAt;saveSync(cfg);}
+    }
+    else if(dirty) toPush=buildPayload();
+    if(toPush){
+      toPush.savedAt=Date.now();
+      const pr=await fetch(cfg.url,{method:'POST',body:JSON.stringify({token:cfg.token,data:toPush})});
+      const pj=await pr.json();
+      if(!pj.ok) throw new Error(pj.error||'保存に失敗しました');
+      cfg.lastSync=toPush.savedAt;saveSync(cfg);
+    }
+    if(editSeq===startSeq) setMeta({dirty:false});
+    syncBusy=false;
+    setSyncStatus(getMeta().dirty?'dirty':'ok');
+    if(editSeq!==startSeq){clearTimeout(pushTimer);pushTimer=setTimeout(()=>syncNow(false),1500);}
+    return true;
+  }catch(err){
+    syncBusy=false;setSyncStatus('error');
+    if(manual) alert('同期できませんでした。\n'+(err&&err.message?err.message:'')+'\n\n電波状況、URL、合言葉を確認してください。\n（データはこの端末に残っています）');
+    return false;
+  }
+}
+// アプリを開いた時・画面に戻った時・電波が戻った時に最新を取りに行く
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible') syncNow(false);});
+window.addEventListener('online',()=>syncNow(false));
+
+// ===================== 候補ドロップダウン（✕で削除可） =====================
+const COMBO_LABEL={sites:'現場',clients:'元請け',workers:'作業員',subs:'外注',materials:'材料',consumables:'消耗品'};
+let comboEl=null,comboInput=null,comboSuppress=false;
+function comboItems(key){
+  let items=state.master[key]||[];
+  if(key==='sites') items=items.filter(s=>(state.siteMaster[s]||{}).status!=='done'); // 完了現場は候補に出さない
+  return items;
+}
+function hideCombo(){if(comboEl) comboEl.style.display='none';}
+function showCombo(input){
+  comboInput=input;
+  const key=input.dataset.combo;
+  const q=input.value.trim();
+  let items=comboItems(key);
+  if(q) items=items.filter(i=>i.includes(q)&&i!==q);
+  if(!comboEl){
+    comboEl=document.createElement('div');comboEl.className='combo-dd';
+    document.body.appendChild(comboEl);
+    comboEl.addEventListener('mousedown',e=>e.preventDefault()); // 入力欄のフォーカスを保つ
+    comboEl.addEventListener('click',onComboClick);
+  }
+  if(!items.length){hideCombo();return;}
+  comboEl.innerHTML=items.map(i=>`<div class="combo-item"><span data-pick="${esc(i)}">${esc(i)}</span><button class="combo-del" data-del="${esc(i)}" title="候補から削除">✕</button></div>`).join('');
+  const r=input.getBoundingClientRect();
+  comboEl.style.left=r.left+'px';
+  comboEl.style.top=(r.bottom+2)+'px';
+  comboEl.style.width=Math.max(r.width,200)+'px';
+  comboEl.style.display='block';
+}
+function onComboClick(e){
+  if(!comboInput) return;
+  const pick=e.target.closest('[data-pick]');
+  const del=e.target.closest('[data-del]');
+  if(pick){
+    comboInput.value=pick.dataset.pick;
+    comboSuppress=true;
+    comboInput.dispatchEvent(new Event('input',{bubbles:true})); // 材料の単価自動入力・外注単価表示を発火
+    comboSuppress=false;
+    hideCombo();
+  }else if(del){
+    const key=comboInput.dataset.combo;
+    const val=del.dataset.del;
+    if(!confirm(`「${val}」を${COMBO_LABEL[key]||''}の候補から削除しますか？\n（保存済みの日報は消えません）`)){comboInput.focus();return;}
+    const arr=state.master[key]||[];
+    const i=arr.indexOf(val);
+    if(i>=0){arr.splice(i,1);saveMaster(state.master);}
+    comboInput.focus();showCombo(comboInput);
+  }
+}
+document.addEventListener('focusin',e=>{if(e.target.dataset&&e.target.dataset.combo) showCombo(e.target);});
+document.addEventListener('input',e=>{if(!comboSuppress&&e.target.dataset&&e.target.dataset.combo) showCombo(e.target);});
+document.addEventListener('focusout',e=>{
+  if(e.target.dataset&&e.target.dataset.combo) setTimeout(()=>{if(document.activeElement!==comboInput) hideCombo();},150);
+});
+// スクロールやスマホのキーボード表示時は、閉じずに位置だけ合わせ直す
+function repositionCombo(){
+  if(!comboEl||comboEl.style.display==='none'||!comboInput) return;
+  if(!document.body.contains(comboInput)||document.activeElement!==comboInput){hideCombo();return;}
+  const r=comboInput.getBoundingClientRect();
+  comboEl.style.left=r.left+'px';comboEl.style.top=(r.bottom+2)+'px';comboEl.style.width=Math.max(r.width,200)+'px';
+}
+window.addEventListener('scroll',e=>{if(e.target!==comboEl) repositionCombo();},true);
+window.addEventListener('resize',repositionCombo);
+
 // ===================== RENDER =====================
-function render(){document.getElementById('app').innerHTML=buildApp();attachEvents();}
+function render(){hideCombo();document.getElementById('app').innerHTML=buildApp();attachEvents();}
 
 function buildApp(){
   return`${buildHeader()}${buildTabs()}
@@ -210,6 +430,7 @@ function buildApp(){
 function buildHeader(){
   return`<div class="header">
     <div class="header-title">${state.title}</div>
+    <span id="sync-ind" style="font-size:11px;cursor:pointer;white-space:nowrap;">${syncIndicator()}</span>
     <button class="header-edit-btn" id="btn-edit-title">✏️ タイトル</button>
   </div>`;
 }
@@ -243,18 +464,27 @@ function buildHome(){
     ${recent.length===0?'<div class="loading">日報がまだありません</div>':recent.map(r=>buildReportItem(r)).join('')}`;
 }
 
-function calcExp(r){
-  // 外注費も経費に含める
-  const subCost=(r.subs||[]).reduce((s,sub)=>{
-    const sm=state.subMaster[sub.name];
-    if(!sm||!sm.unitPrice) return s;
-    return s+(parseFloat(sm.unitPrice)||0)*(parseFloat(sub.count)||0);
+// 経費の内訳（自社人工費・外注費・材料・消耗品・高速・駐車）
+function calcBreakdown(r){
+  const labor=dedupePeople(r.workers).reduce((s,w)=>{
+    const u=parseFloat((state.workerMaster[w.name]||{}).unitPrice)||0;
+    return s+u*workerCount(w);
   },0);
-  return calcRows(r.materials||[])
-       +calcRows(r.consumables||[])
-       +calcTRows(r.highways||[])
-       +calcTRows(r.parkings||[])
-       +subCost;
+  const sub=dedupePeople(r.subs).reduce((s,x)=>{
+    const u=parseFloat((state.subMaster[x.name]||{}).unitPrice)||0;
+    return s+u*subCount(x);
+  },0);
+  return{
+    labor,sub,
+    mat:calcRows(r.materials||[]),
+    con:calcRows(r.consumables||[]),
+    hwy:calcTRows(r.highways||[]),
+    pkg:calcTRows(r.parkings||[]),
+  };
+}
+function calcExp(r){
+  const b=calcBreakdown(r);
+  return b.labor+b.sub+b.mat+b.con+b.hwy+b.pkg;
 }
 
 // ── FORM ──
@@ -285,8 +515,7 @@ function buildForm(id){
       <label>日付</label>
       <input type="date" id="f-date" value="${r.date||today()}">
       <label>現場名</label>
-      <input type="text" id="f-site" value="${r.site||''}" placeholder="現場名を入力" list="list-sites" autocomplete="off">
-      <datalist id="list-sites">${masterSites.map(s=>`<option value="${s}">`).join('')}</datalist>
+      <input type="text" id="f-site" value="${esc(r.site||'')}" placeholder="現場名を入力" data-combo="sites" autocomplete="off">
       <label>住所</label>
       <div class="addr-row">
         <div class="addr-wrap" style="flex:1;">
@@ -298,8 +527,7 @@ function buildForm(id){
       <label>移動距離（km）</label>
       <input type="number" id="f-distance" value="${r.distance||''}" placeholder="0">
       <label>元請け</label>
-      <input type="text" id="f-client" value="${r.client||''}" placeholder="元請け会社名" list="list-clients">
-      <datalist id="list-clients">${masterClients.map(c=>`<option value="${c}">`).join('')}</datalist>
+      <input type="text" id="f-client" value="${esc(r.client||'')}" placeholder="元請け会社名" data-combo="clients" autocomplete="off">
     </div>
 
     <div class="card">
@@ -327,7 +555,7 @@ function buildForm(id){
     <div class="card">
       <div class="card-title">作業員</div>
       <div id="workers-wrap">
-        ${(r.workers||[]).map((w,i)=>buildPersonRow('worker',w,i)).join('')}
+        ${dedupePeople(r.workers).map((w,i)=>buildPersonRow('worker',w,i)).join('')}
       </div>
       <button class="btn-ghost" id="btn-add-worker">＋ 作業員追加</button>
     </div>
@@ -336,7 +564,7 @@ function buildForm(id){
       <div class="card-title">外注</div>
       <div style="font-size:11px;color:var(--text3);margin-bottom:8px;">マスタに常用単価を登録しておくと外注費が自動計算されます</div>
       <div id="subs-wrap">
-        ${(r.subs||[]).map((s,i)=>buildSubRow(s,i)).join('')}
+        ${dedupePeople(r.subs).map((s,i)=>buildSubRow(s,i)).join('')}
       </div>
       <button class="btn-ghost" id="btn-add-sub">＋ 外注追加</button>
     </div>
@@ -427,10 +655,9 @@ function buildPersonRow(type,row,i){
   const prefix=isWorker?'w':'s';
   const listId=isWorker?'list-workers':'list-subs';
   const placeholder=isWorker?'作業員名':'外注会社名';
-  const masterItems=isWorker?(state.master.workers||[]):(state.master.subs||[]);
+  const comboKey=isWorker?'workers':'subs';
   return`<div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;" data-${prefix}-idx="${i}">
-    <input type="text" class="${prefix}-name" value="${row.name||''}" placeholder="${placeholder}" list="${listId}" style="flex:1;padding:9px 12px;background:var(--bg);border:1px solid var(--border2);border-radius:6px;color:var(--text);font-size:14px;outline:none;">
-    <datalist id="${listId}">${masterItems.map(m=>`<option value="${m}">`).join('')}</datalist>
+    <input type="text" class="${prefix}-name" value="${esc(row.name||'')}" placeholder="${placeholder}" data-combo="${comboKey}" autocomplete="off" style="flex:1;padding:9px 12px;background:var(--bg);border:1px solid var(--border2);border-radius:6px;color:var(--text);font-size:14px;outline:none;">
     <input type="number" class="${prefix}-count" value="${row.count||''}" placeholder="人数" style="width:70px;padding:9px 12px;background:var(--bg);border:1px solid var(--border2);border-radius:6px;color:var(--text);font-size:14px;outline:none;">
     <button class="btn-danger" onclick="${isWorker?'removeWorker':'removeSub'}(${i})">✕</button>
   </div>`;
@@ -444,10 +671,9 @@ function buildSubRow(row,i){
   const total=sm.unitPrice&&count?(parseFloat(sm.unitPrice)*count):'';
   return`<div style="margin-bottom:8px;" data-s-idx="${i}">
     <div style="display:flex;gap:8px;align-items:center;">
-      <input type="text" class="s-name" value="${row.name||''}" placeholder="外注会社名" list="list-subs"
+      <input type="text" class="s-name" value="${esc(row.name||'')}" placeholder="外注会社名" data-combo="subs" autocomplete="off"
         style="flex:1;padding:9px 12px;background:var(--bg);border:1px solid var(--border2);border-radius:6px;color:var(--text);font-size:14px;outline:none;"
         oninput="refreshSubRow(${i},this.closest('[data-s-idx]'))">
-      <datalist id="list-subs">${(state.master.subs||[]).map(m=>`<option value="${m}">`).join('')}</datalist>
       <input type="number" class="s-count" value="${row.count||''}" placeholder="人数"
         style="width:70px;padding:9px 12px;background:var(--bg);border:1px solid var(--border2);border-radius:6px;color:var(--text);font-size:14px;outline:none;"
         oninput="refreshSubRow(${i},this.closest('[data-s-idx]'))">
@@ -461,12 +687,10 @@ function buildSubRow(row,i){
 
 function buildDetailRow(type,row,idx){
   const master=type==='mat'?state.matMaster:state.conMaster;
-  const masterList=type==='mat'?(state.master.materials||[]):(state.master.consumables||[]);
-  const listId=type==='mat'?'list-mat-names':'list-con-names';
+  const comboKey=type==='mat'?'materials':'consumables';
   return`<tr data-${type}-idx="${idx}">
     <td>
-      <datalist id="${listId}">${masterList.map(m=>`<option value="${m}">`).join('')}</datalist>
-      <input type="text" class="${type}-name" value="${row.name||''}" placeholder="品名" list="${listId}"
+      <input type="text" class="${type}-name" value="${esc(row.name||'')}" placeholder="品名" data-combo="${comboKey}" autocomplete="off"
         oninput="fillMasterDefaults('${type}',${idx},this.value)">
     </td>
     <td><input type="number" class="${type}-qty" value="${row.qty||''}" placeholder="1" style="width:60px;"></td>
@@ -515,6 +739,103 @@ function buildReportItem(r,clickable=false){
 
 // ── SUMMARY ──
 function buildSummary(){
+  const m=state.summaryMode;
+  return`
+    <div style="display:flex;gap:6px;margin-bottom:14px;">
+      <button class="btn btn-sm ${m==='month'?'btn-primary':'btn-ghost'}" data-smode="month" style="flex:1;margin-top:0;">📅 月別</button>
+      <button class="btn btn-sm ${m==='site'?'btn-primary':'btn-ghost'}" data-smode="site" style="flex:1;margin-top:0;">🏗 現場別</button>
+    </div>
+    ${m==='site'?buildSummarySite():buildSummaryMonth()}`;
+}
+
+// 現場ごとの集計（全期間）
+function siteStats(){
+  const map={};
+  const blank=site=>({site,clients:new Set(),dates:new Set(),first:'',last:'',count:0,ninku:0,subNinku:0,
+    b:{labor:0,sub:0,mat:0,con:0,hwy:0,pkg:0}});
+  Object.values(state.reports).forEach(r=>{
+    if(!r.site) return;
+    const s=map[r.site]||(map[r.site]=blank(r.site));
+    const b=calcBreakdown(r);
+    Object.keys(b).forEach(k=>s.b[k]+=b[k]);
+    s.count++;
+    if(r.client) s.clients.add(r.client);
+    if(r.date){
+      s.dates.add(r.date);
+      if(!s.first||r.date<s.first) s.first=r.date;
+      if(!s.last||r.date>s.last) s.last=r.date;
+    }
+    s.ninku+=dedupePeople(r.workers).reduce((t,w)=>t+workerCount(w),0);
+    s.subNinku+=dedupePeople(r.subs).reduce((t,x)=>t+subCount(x),0);
+  });
+  // 日報はまだ無いが請負金額だけ登録済みの現場も表示
+  (state.master.sites||[]).forEach(site=>{
+    if(!map[site]&&contractTotal(site,state.siteMaster)>0) map[site]=blank(site);
+  });
+  return Object.values(map).map(s=>{
+    const exp=Object.values(s.b).reduce((a,v)=>a+v,0);
+    const contract=contractTotal(s.site,state.siteMaster);
+    const sm=state.siteMaster[s.site]||{};
+    return{...s,exp,contract,profit:contract-exp,
+      status:sm.status==='done'?'done':'active',doneDate:sm.doneDate||''};
+  }).sort((a,b)=>(b.last||'')>(a.last||'')?1:-1);
+}
+
+function buildSummarySite(){
+  const all=siteStats();
+  const f=state.siteFilter;
+  const list=all.filter(s=>f==='all'||s.status===f);
+  const nActive=all.filter(s=>s.status==='active').length;
+  const nDone=all.filter(s=>s.status==='done').length;
+  const tC=list.reduce((a,s)=>a+s.contract,0);
+  const tE=list.reduce((a,s)=>a+s.exp,0);
+  const tP=tC-tE;
+  const md=d=>d?d.slice(5).replace('-','/'):'';
+  const row=(label,val,cls='')=>`<div class="breakdown-item"><span class="breakdown-name">${label}</span><span class="breakdown-val ${cls}">${val}</span></div>`;
+  return`
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;">
+      <button class="btn btn-sm ${f==='active'?'btn-primary':'btn-ghost'}" data-sfilter="active" style="margin-top:0;">施工中 ${nActive}</button>
+      <button class="btn btn-sm ${f==='done'?'btn-primary':'btn-ghost'}" data-sfilter="done" style="margin-top:0;">完了 ${nDone}</button>
+      <button class="btn btn-sm ${f==='all'?'btn-primary':'btn-ghost'}" data-sfilter="all" style="margin-top:0;">すべて</button>
+    </div>
+    <div class="summary-panel">
+      <div class="summary-row"><span class="summary-label">請負金額合計</span><span class="summary-value">¥${fmt(tC)}</span></div>
+      <div class="summary-row"><span class="summary-label">経費合計</span><span class="summary-value">¥${fmt(tE)}</span></div>
+      <div class="summary-row"><span class="summary-label">利益合計</span><span class="summary-value ${tP>=0?'green':'red'}">¥${fmt(tP)}</span></div>
+    </div>
+    ${list.map(s=>{
+      const margin=s.contract>0?(s.profit/s.contract*100).toFixed(1)+'%':'―';
+      const pc=s.profit>=0?'green':'red';
+      return`<div class="card" style="margin-bottom:10px;">
+        <div class="card-header" style="margin-bottom:4px;">
+          <div style="font-size:14px;font-weight:700;">${esc(s.site)}</div>
+          <span class="badge ${s.status==='done'?'badge-gray':'badge-green'}">${s.status==='done'?'完了':'施工中'}</span>
+        </div>
+        <div class="site-meta">
+          ${[...s.clients].map(esc).join('・')||'元請け未設定'}<br>
+          ${s.first?`${md(s.first)}〜${md(s.last)}　稼働${s.dates.size}日`:'日報なし'}
+          ${s.ninku?`　自社${s.ninku}人工`:''}${s.subNinku?`　外注${s.subNinku}人工`:''}
+          ${s.status==='done'&&s.doneDate?`<br>完了日 ${s.doneDate.replace(/-/g,'/')}`:''}
+        </div>
+        ${row('請負金額',`¥${fmt(s.contract)}`)}
+        ${s.contract===0?`<div style="font-size:11px;color:var(--orange);padding:4px 0;">請負金額が未登録です（マスタ→現場で登録）</div>`:''}
+        ${s.b.labor?row('　自社人工費',`¥${fmt(s.b.labor)}`):''}
+        ${s.b.sub?row('　外注費',`¥${fmt(s.b.sub)}`):''}
+        ${s.b.mat?row('　材料費',`¥${fmt(s.b.mat)}`):''}
+        ${s.b.con?row('　消耗品費',`¥${fmt(s.b.con)}`):''}
+        ${s.b.hwy?row('　高速代',`¥${fmt(s.b.hwy)}`):''}
+        ${s.b.pkg?row('　駐車場代',`¥${fmt(s.b.pkg)}`):''}
+        ${row('経費合計',`¥${fmt(s.exp)}`)}
+        ${row('<b>利益</b>',`<b>¥${fmt(s.profit)}</b>`,pc)}
+        ${row('利益率',margin,pc)}
+        <button class="btn-ghost" data-site-status="${esc(s.site)}" style="width:100%;margin-top:10px;">
+          ${s.status==='done'?'↩ 施工中に戻す':'✅ この現場を完了にする'}
+        </button>
+      </div>`;
+    }).join('')||'<div class="loading">該当する現場はありません</div>'}`;
+}
+
+function buildSummaryMonth(){
   const clients=state.master.clients||[];
   const allRpts=Object.values(state.reports);
   const ymDate=new Date(state.reportFilterYm+'-01');
@@ -582,6 +903,7 @@ function buildMaster(){
     ${t==='sites'?buildSitesMaster(items):
       t==='clients'?buildClientsMaster(items):
       t==='subs'?buildSubsMaster(items):
+      t==='workers'?buildWorkersMaster(items):
       t==='materials'?buildMatConMaster('mat',items):
       t==='consumables'?buildMatConMaster('con',items):
       t==='highways'?buildHighwaysMaster():
@@ -603,9 +925,11 @@ function buildSitesMaster(items){
     ${items.map((site,i)=>{
       const d=sm[site]||{contractAmount:'',adjustments:[]};
       const adjs=d.adjustments||[];
+      const done=d.status==='done';
       return`<div class="card" style="margin-bottom:10px;">
         <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
-          <span style="flex:1;font-weight:600;">${site}</span>
+          <span style="flex:1;font-weight:600;">${esc(site)}</span>
+          <button class="badge ${done?'badge-gray':'badge-green'}" data-site-status="${esc(site)}" style="border:none;cursor:pointer;">${done?'完了':'施工中'}</button>
           <button class="btn-danger" data-master-del="${i}">削除</button>
         </div>
         <label>請負金額（円）</label>
@@ -682,6 +1006,30 @@ function buildSubsMaster(items){
       </div>`).join('')||'<div class="loading">まだ登録がありません</div>'}`;
 }
 
+// 作業員マスタ（人工単価）
+function buildWorkersMaster(items){
+  const wm=state.workerMaster;
+  return`
+    <div style="display:flex;gap:8px;margin-bottom:12px;">
+      <input type="text" id="master-new-val" placeholder="作業員名" style="flex:1;">
+      <button class="btn btn-primary btn-sm" id="btn-master-add">追加</button>
+    </div>
+    <div style="font-size:11px;color:var(--text3);margin-bottom:10px;">人工単価を登録すると、現場別収支で自社の人工費として差し引かれます（未登録なら0円）</div>
+    ${items.map((item,i)=>`
+      <div class="card" style="margin-bottom:8px;">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+          <span style="flex:1;font-weight:600;">${esc(item)}</span>
+          <button class="btn-danger" data-master-del="${i}">削除</button>
+        </div>
+        <label>人工単価（円/人工）</label>
+        <div style="display:flex;gap:8px;">
+          <input type="number" class="worker-unit" data-idx="${i}" value="${wm[item]?wm[item].unitPrice:''}" placeholder="例: 20000" style="flex:1;">
+          <button class="btn btn-primary btn-sm worker-unit-save" data-idx="${i}">保存</button>
+        </div>
+        ${wm[item]&&wm[item].unitPrice?`<div style="font-size:12px;color:var(--green);margin-top:6px;">¥${fmt(wm[item].unitPrice)} / 人工</div>`:''}
+      </div>`).join('')||'<div class="loading">まだ登録がありません</div>'}`;
+}
+
 // 材料・消耗品マスタ（数量・単価付き）
 function buildMatConMaster(type,items){
   const master=type==='mat'?state.matMaster:state.conMaster;
@@ -750,7 +1098,7 @@ function buildHighwaysMaster(){
 // ── SETTINGS ──
 function buildSettings(){
   const total=Object.keys(state.reports).length;
-  const dataStr=JSON.stringify({reports:state.reports,master:state.master,clients:state.clients,siteMaster:state.siteMaster,subMaster:state.subMaster,matMaster:state.matMaster,conMaster:state.conMaster,hwyMaster:state.hwyMaster,title:state.title});
+  const dataStr=JSON.stringify({reports:state.reports,master:state.master,clients:state.clients,siteMaster:state.siteMaster,subMaster:state.subMaster,matMaster:state.matMaster,conMaster:state.conMaster,hwyMaster:state.hwyMaster,workerMaster:state.workerMaster,title:state.title});
   const blob='data:application/json;charset=utf-8,'+encodeURIComponent(dataStr);
   return`
     <div class="card">
@@ -763,8 +1111,34 @@ function buildSettings(){
         <button class="btn-danger" id="btn-clear-all">⚠ 全データ削除</button>
       </div>
     </div>
+    ${buildSyncCard()}
     <div class="card" style="margin-top:12px;">
-      <div style="font-size:12px;color:var(--text3);">バージョン v5.0 ／ 株式会社技匠</div>
+      <div style="font-size:12px;color:var(--text3);">バージョン v7.0 ／ 株式会社技匠</div>
+    </div>`;
+}
+
+function buildSyncCard(){
+  const cfg=loadSync();
+  const on=!!(cfg.url&&cfg.token);
+  const last=cfg.lastSync?new Date(cfg.lastSync).toLocaleString('ja-JP'):'まだ同期していません';
+  return`
+    <div class="card" style="margin-top:12px;">
+      <div class="card-title">☁ Googleドライブ同期（PC・スマホ共通）</div>
+      ${on?`
+        <div style="display:flex;justify-content:space-between;padding:6px 0;font-size:13px;"><span style="color:var(--text2);">状態</span><span>${syncIndicator()}</span></div>
+        <div style="display:flex;justify-content:space-between;padding:6px 0;font-size:13px;"><span style="color:var(--text2);">最終同期</span><span>${last}</span></div>
+        <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px;">
+          <button class="btn btn-primary" id="btn-sync-now">🔄 今すぐ同期</button>
+          <button class="btn-ghost" id="btn-sync-off">同期を解除</button>
+        </div>
+      `:`
+        <div style="font-size:12px;color:var(--text3);margin-bottom:6px;">Apps ScriptのURLと合言葉を入れると、保存のたびにGoogleドライブへ自動保存し、開いたときに最新データを読み込みます。</div>
+        <label>Apps ScriptのURL（…/exec で終わるもの）</label>
+        <input type="url" id="sync-url" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(cfg.url||'')}">
+        <label>合言葉</label>
+        <input type="text" id="sync-token" placeholder="スクリプトに書いた合言葉" value="${esc(cfg.token||'')}" autocomplete="off">
+        <button class="btn btn-primary" id="btn-sync-connect" style="width:100%;margin-top:12px;">接続する</button>
+      `}
     </div>`;
 }
 
@@ -855,6 +1229,33 @@ function attachEvents(){
   document.getElementById('btn-prev-ym-s')?.addEventListener('click',()=>{const d=new Date(state.reportFilterYm+'-01');d.setMonth(d.getMonth()-1);state.reportFilterYm=ym(d);render();});
   document.getElementById('btn-next-ym-s')?.addEventListener('click',()=>{const d=new Date(state.reportFilterYm+'-01');d.setMonth(d.getMonth()+1);state.reportFilterYm=ym(d);render();});
   document.querySelectorAll('[data-filter]').forEach(btn=>{btn.onclick=()=>{state.reportFilter=btn.dataset.filter;render();};});
+  // 収支：月別/現場別切替・現場フィルタ
+  document.querySelectorAll('[data-smode]').forEach(btn=>{btn.onclick=()=>{state.summaryMode=btn.dataset.smode;render();};});
+  document.querySelectorAll('[data-sfilter]').forEach(btn=>{btn.onclick=()=>{state.siteFilter=btn.dataset.sfilter;render();};});
+  // 現場の完了／施工中切替
+  document.querySelectorAll('[data-site-status]').forEach(btn=>{
+    btn.onclick=()=>{
+      const site=btn.dataset.siteStatus;
+      if(!state.siteMaster[site]) state.siteMaster[site]={contractAmount:0,adjustments:[]};
+      const sm=state.siteMaster[site];
+      if(sm.status==='done'){
+        sm.status='active';delete sm.doneDate;
+      }else{
+        if(!confirm(`「${site}」を完了にしますか？\n（完了した現場は日報入力の候補に出なくなります）`)) return;
+        sm.status='done';sm.doneDate=today();
+      }
+      saveSiteMaster(state.siteMaster);render();
+    };
+  });
+  // 作業員 人工単価保存
+  document.querySelectorAll('.worker-unit-save').forEach(btn=>{
+    btn.onclick=()=>{
+      const i=btn.dataset.idx;
+      const name=(state.master.workers||[])[i];if(!name) return;
+      const price=parseFloat(document.querySelector(`.worker-unit[data-idx="${i}"]`)?.value)||0;
+      state.workerMaster[name]={unitPrice:price};saveWorkerMaster(state.workerMaster);render();
+    };
+  });
   // addr
   const addrInput=document.getElementById('f-address');
   const candidatesBox=document.getElementById('addr-candidates');
@@ -903,7 +1304,7 @@ function attachEvents(){
   // save form
   document.getElementById('btn-save-form')?.addEventListener('click',function(){
     const id=this.dataset.id;
-    const data=collectForm();data.id=id;
+    const data=collectForm();data.id=id;data.updatedAt=Date.now();
     state.reports[id]=data;saveReports(state.reports);
     const m=state.master;
     if(data.site&&!m.sites.includes(data.site)) m.sites.push(data.site);
@@ -915,7 +1316,10 @@ function attachEvents(){
   });
   document.getElementById('btn-delete-form')?.addEventListener('click',function(){
     if(confirm('この日報を削除しますか？')){
-      delete state.reports[this.dataset.id];saveReports(state.reports);
+      const delId=this.dataset.id;
+      delete state.reports[delId];
+      const del=load(DELK)||{};del[delId]=Date.now();save(DELK,del);
+      saveReports(state.reports);
       state.editingId=null;state.tab='reports';render();
     }
   });
@@ -923,14 +1327,15 @@ function attachEvents(){
   document.getElementById('btn-add-worker')?.addEventListener('click',()=>{
     const wrap=document.getElementById('workers-wrap');
     const idx=wrap.querySelectorAll('[data-w-idx]').length;
-    const div=document.createElement('div');div.setAttribute('data-w-idx',idx);
-    div.innerHTML=buildPersonRow('worker',{name:'',count:''},idx);wrap.appendChild(div);
+    // v6修正: 以前は行が二重に入れ子になり、保存時に同じ作業員が2回記録されていた
+    const tmp=document.createElement('div');
+    tmp.innerHTML=buildPersonRow('worker',{name:'',count:''},idx);wrap.appendChild(tmp.firstElementChild);
   });
   document.getElementById('btn-add-sub')?.addEventListener('click',()=>{
     const wrap=document.getElementById('subs-wrap');
     const idx=wrap.querySelectorAll('[data-s-idx]').length;
-    const div=document.createElement('div');div.setAttribute('data-s-idx',idx);
-    div.innerHTML=buildSubRow({name:'',count:''},idx);wrap.appendChild(div);
+    const tmp=document.createElement('div');
+    tmp.innerHTML=buildSubRow({name:'',count:''},idx);wrap.appendChild(tmp.firstElementChild);
   });
   const addDRow=(bodyId,type)=>{
     const tbody=document.getElementById(bodyId);
@@ -1055,6 +1460,7 @@ function attachEvents(){
         if(d.matMaster){state.matMaster=d.matMaster;saveMatMaster(d.matMaster);}
         if(d.conMaster){state.conMaster=d.conMaster;saveConMaster(d.conMaster);}
         if(d.hwyMaster){state.hwyMaster=d.hwyMaster;saveHwyMaster(d.hwyMaster);}
+        if(d.workerMaster){state.workerMaster=d.workerMaster;saveWorkerMaster(d.workerMaster);}
         if(d.title){state.title=d.title;saveTitle(d.title);}
         alert('取り込み完了しました');render();
       }catch{alert('ファイルの読み込みに失敗しました');}
@@ -1062,7 +1468,33 @@ function attachEvents(){
     reader.readAsText(file);
   });
   document.getElementById('btn-clear-all')?.addEventListener('click',()=>{
-    if(confirm('全データを削除します。本当によろしいですか？')){state.reports={};saveReports({});alert('削除しました');render();}
+    if(confirm('全データを削除します。本当によろしいですか？')){
+      const del=load(DELK)||{};const now=Date.now();
+      Object.keys(state.reports).forEach(id=>del[id]=now);save(DELK,del);
+      state.reports={};saveReports({});alert('削除しました');render();
+    }
+  });
+  // ── 同期設定 ──
+  document.getElementById('sync-ind')?.addEventListener('click',()=>{state.tab='settings';render();});
+  document.getElementById('btn-sync-connect')?.addEventListener('click',async()=>{
+    const url=(document.getElementById('sync-url')?.value||'').trim();
+    const token=(document.getElementById('sync-token')?.value||'').trim();
+    if(!/^https:\/\/script\.google(usercontent)?\.com\//.test(url)){alert('URLが正しくありません。\nhttps://script.google.com/macros/s/…/exec の形のURLを貼り付けてください。');return;}
+    if(!token){alert('合言葉を入力してください');return;}
+    const cfg=loadSync();cfg.url=url;cfg.token=token;cfg.lastSync=0;saveSync(cfg);
+    setMeta({dirty:true}); // 初回は、この端末のデータとドライブのデータを合わせる
+    const ok=await syncNow(true);
+    if(ok) alert('✅ Googleドライブと接続できました。\nこの端末のデータとドライブのデータを合わせて保存しました。');
+    render();
+  });
+  document.getElementById('btn-sync-now')?.addEventListener('click',async()=>{
+    const ok=await syncNow(true);
+    if(ok) alert('同期しました');
+    render();
+  });
+  document.getElementById('btn-sync-off')?.addEventListener('click',()=>{
+    if(!confirm('同期を解除しますか？\n（この端末のデータもドライブのデータも消えません）')) return;
+    localStorage.removeItem(SYNCK);render();
   });
 }
 
@@ -1128,6 +1560,7 @@ window.refreshSubRow=(idx,rowEl)=>{
 };
 
 render();
+syncNow(false);
 </script>
 </body>
 </html>
